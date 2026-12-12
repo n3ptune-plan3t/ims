@@ -618,6 +618,10 @@ private val smsHandler = SipSmsHandler(
         extras: Map<String, String>,
         held: Boolean,
     ) -> Unit)? = null
+    var onConferenceStateUpdated: ((
+        callId: String,
+        participants: List<ConferenceParticipant>,
+    ) -> Unit)? = null
 
 
     private fun unregisterImsNetworkCallback(reason: String) {
@@ -2870,6 +2874,7 @@ fun onWfcDisabled(reason: String) {
         setRequestCallback(SipMethod.CANCEL, ::handleCancel)
         setRequestCallback(SipMethod.BYE, ::handleCancel)
         setRequestCallback(SipMethod.UPDATE, ::handleUpdate)
+        setRequestCallback(SipMethod.NOTIFY, ::handleNotify)
     }
 
 
@@ -4062,6 +4067,7 @@ fun onWfcDisabled(reason: String) {
         val isBye = request.method == SipMethod.BYE
 
         handlePendingWaitingCancel(request, callId)?.let { return it }
+        handleMergedLegTermination(callId, isBye)?.let { return it }
 
         // RFC 3261 §9.2: CANCEL has no effect if we already sent a final response
         // for the INVITE. Reply 200 OK to the CANCEL transaction, but keep the
@@ -4529,6 +4535,11 @@ fun onWfcDisabled(reason: String) {
     private var pendingSwapHeldActiveCall: Call? = null
     private var pendingOutgoingInvite: PendingOutgoingInvite? = null
     private var pendingWaitingInvite: PendingWaitingInvite? = null
+    private val conferenceMergeInProgress = AtomicBoolean(false)
+    @Volatile
+    private var activeConferenceCallId: String? = null
+    private val mergedLegCallIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val mergedLegCalls = java.util.concurrent.ConcurrentHashMap<String, Call>()
     private fun logDuplicateOutgoingConnectedOnce(callId: String, reason: String) {
         val key = "${callId.ifBlank { "<blank>" }}|$reason"
         if (!outgoingConnectedDuplicateLogKeys.add(key)) return
@@ -9030,4 +9041,405 @@ fun onWfcDisabled(reason: String) {
             }
         }
     }
+
+    private fun handleMergedLegTermination(callId: String, isBye: Boolean): Int? {
+        if (!mergedLegCallIds.remove(callId)) return null
+        Rlog.i(TAG, "Handling termination for already-merged 1:1 leg: callId=$callId isBye=$isBye")
+        sessionRefresher.cancel(callId, "merged leg terminated")
+        dispatcher.removeWriterForCallId(callId)
+        mergedLegCalls.remove(callId)?.let { leg ->
+            if (!leg.outgoing) rememberTerminatedIncomingCall(callId, "merged leg terminated")
+            try { leg.rtpSocket.close() } catch (_: Throwable) {}
+        }
+        return 200
+    }
+
+    fun handleNotify(request: SipRequest): Int {
+        val callId = request.callIdOrEmpty()
+        val event = request.headers["event"]?.getOrNull(0)?.lowercase()?.substringBefore(';')?.trim().orEmpty()
+        val contentType = request.headers["content-type"]?.getOrNull(0)?.lowercase()?.substringBefore(';')?.trim().orEmpty()
+        if (event == "conference" || contentType == "application/conference-info+xml") {
+            val xml = String(request.body, Charsets.UTF_8)
+            val participants = SipConferenceSupport.parseConferenceInfoXml(xml)
+            Rlog.i(TAG, "NOTIFY conference-info received: callId=$callId participants=${participants.size}")
+            if (callId.isNotEmpty() && participants.isNotEmpty()) {
+                onConferenceStateUpdated?.invoke(callId, participants)
+            }
+        } else if (event == "refer" || contentType == "message/sipfrag") {
+            val frag = String(request.body, Charsets.US_ASCII)
+            val status = SipConferenceSupport.parseSipFragStatusCode(frag)
+            Rlog.i(TAG, "NOTIFY refer received: callId=$callId sipfragStatus=$status")
+        } else {
+            Rlog.d(TAG, "NOTIFY received: callId=$callId event=$event contentType=$contentType")
+        }
+        return 200
+    }
+
+    private fun extractConferenceParticipantUri(call: Call): String {
+        val raw = if (call.outgoing) {
+            call.callHeaders["to"]?.getOrNull(0) ?: call.remoteContact
+        } else {
+            call.callHeaders["from"]?.getOrNull(0) ?: call.remoteContact
+        }
+        return SipConferenceSupport.extractUriFromHeader(raw)
+    }
+
+    private fun sendReferOnCall(
+        call: Call,
+        referTo: String,
+        label: String,
+        onComplete: (Boolean, Int) -> Unit,
+    ): Boolean {
+        val callId = call.callIdOrEmpty()
+        val headers = localDialogHeadersForRequest(call, SipMethod.REFER) -
+            "content-length" +
+            mapOf(
+                "refer-to" to listOf(referTo),
+                "referred-by" to listOf("<$mySip>"),
+                "event" to listOf("refer"),
+                "accept-contact" to listOf("*;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\""),
+            )
+        val referCseq = headers["cseq"]?.getOrNull(0)?.substringBefore(' ')?.toIntOrNull()
+            ?: return false
+        val req = SipRequest(SipMethod.REFER, call.remoteContact, headers)
+        setResponseCallback(callId, referCseq, SipMethod.REFER) { response ->
+            when (response.statusCode) {
+                in 100..199 -> false
+                in 200..299 -> {
+                    Rlog.i(TAG, "REFER ($label) accepted: callId=$callId status=${response.statusCode}")
+                    onComplete(true, response.statusCode)
+                    true
+                }
+                else -> {
+                    Rlog.w(TAG, "REFER ($label) rejected: callId=$callId status=${response.statusCode} ${response.statusString}")
+                    onComplete(false, response.statusCode)
+                    true
+                }
+            }
+        }
+        Rlog.i(TAG, "Sending REFER ($label): callId=$callId cseq=$referCseq referTo=$referTo")
+        return writeSipBytesWithFlush(socket.gWriter(), "conference REFER ($label)", req.toByteArray())
+    }
+
+    private fun sendConferenceSubscribe(confCall: Call) {
+        val callId = confCall.callIdOrEmpty()
+        val headers = localDialogHeadersForRequest(confCall, SipMethod.SUBSCRIBE) -
+            "content-length" +
+            mapOf(
+                "event" to listOf("conference"),
+                "accept" to listOf("application/conference-info+xml"),
+                "expires" to listOf("3600"),
+            )
+        val subCseq = headers["cseq"]?.getOrNull(0)?.substringBefore(' ')?.toIntOrNull() ?: return
+        val req = SipRequest(SipMethod.SUBSCRIBE, confCall.remoteContact, headers)
+        setResponseCallback(callId, subCseq, SipMethod.SUBSCRIBE) { response ->
+            Rlog.d(TAG, "Conference SUBSCRIBE response: callId=$callId status=${response.statusCode}")
+            response.statusCode >= 200
+        }
+        writeSipBytesWithFlush(socket.gWriter(), "conference SUBSCRIBE", req.toByteArray())
+    }
+
+    fun mergeConference(
+        onResult: (
+            success: Boolean,
+            confCallId: String?,
+            codecExtras: Map<String, String>,
+            initialParticipants: List<ConferenceParticipant>,
+            errorReason: String?,
+        ) -> Unit,
+    ) {
+        thread {
+            val active = currentCall
+            val held = heldForegroundCall ?: pendingSwapHeldActiveCall
+            if (active == null || held == null) {
+                onResult(false, null, emptyMap(), emptyList(), "Need both an active and a held call to merge")
+                return@thread
+            }
+            if (!conferenceMergeInProgress.compareAndSet(false, true)) {
+                onResult(false, null, emptyMap(), emptyList(), "Conference merge already in progress")
+                return@thread
+            }
+
+            val activeId = active.callIdOrEmpty()
+            val heldId = held.callIdOrEmpty()
+            val activeReplaces = SipConferenceSupport.buildReplacesValue(
+                callId = activeId,
+                outgoing = active.outgoing,
+                fromHeader = active.callHeaders["from"]?.getOrNull(0).orEmpty(),
+                toHeader = active.callHeaders["to"]?.getOrNull(0).orEmpty(),
+            )
+            val heldReplaces = SipConferenceSupport.buildReplacesValue(
+                callId = heldId,
+                outgoing = held.outgoing,
+                fromHeader = held.callHeaders["from"]?.getOrNull(0).orEmpty(),
+                toHeader = held.callHeaders["to"]?.getOrNull(0).orEmpty(),
+            )
+            if (activeReplaces == null || heldReplaces == null) {
+                conferenceMergeInProgress.set(false)
+                onResult(false, null, emptyMap(), emptyList(), "Missing dialog tags for Replaces")
+                return@thread
+            }
+
+            val activeTargetUri = extractConferenceParticipantUri(active)
+            val heldTargetUri = extractConferenceParticipantUri(held)
+            val confRtpSocket = createOutgoingCallRtpSocket()
+            if (confRtpSocket == null) {
+                conferenceMergeInProgress.set(false)
+                onResult(false, null, emptyMap(), emptyList(), "Failed to allocate conference RTP socket")
+                return@thread
+            }
+
+            val sdpOffer = buildOutgoingInviteSdpOffer(confRtpSocket)
+            val localEndpoint = if (socket.gLocalAddr() is Inet6Address) {
+                "[${socket.gLocalAddr().hostAddress}]:${serverSocket.localPort}"
+            } else {
+                "${socket.gLocalAddr().hostAddress}:${serverSocket.localPort}"
+            }
+            val transport = if (socket is SipConnectionTcp) "tcp" else "udp"
+            val timerPolicy = inviteSessionTimerPolicy.currentForRealm(realm)
+            val confFactoryUri = SipConferenceSupport.defaultConferenceFactoryUri(realm)
+            val inviteCtx = SipOutgoingInviteRequestBuilder.buildConferenceInvite(
+                logTag = TAG,
+                conferenceFactoryUri = confFactoryUri,
+                outgoingInviteBody = sdpOffer.inviteBody,
+                carrierSettings = carrierSettings,
+                realm = realm,
+                registrationTech = imsRegistrationTech,
+                mySip = mySip,
+                myTel = myTel,
+                imei = imei,
+                commonHeaders = commonHeaders,
+                localEndpoint = localEndpoint,
+                transport = transport,
+                sessionExpiresSeconds = timerPolicy.sessionExpiresSeconds,
+                minSeSeconds = timerPolicy.minSeSeconds,
+                generatedCallIdHeaders = generateCallId(),
+                accessNetworkHeaders = SipAccessNetworkHeaders.forOutgoingInvite(
+                    logTag = TAG,
+                    telephonyManager = subTelephonyManager,
+                    registrationTech = imsRegistrationTech,
+                    policy = carrierSettings.policy.outgoingPaniPolicy,
+                    visitedNetworkPolicy = carrierSettings.policy.outgoingVisitedNetworkPolicy,
+                    visitedNetworkId = realm,
+                ),
+                preconditionEnabled = false,
+                supportSecurityAgreement = carrierSettings.ipsecSupported,
+            )
+
+            val confCallId = inviteCtx.request.headers["call-id"]!![0]
+            val inviteCseq = inviteCtx.request.headers["cseq"]?.getOrNull(0)?.substringBefore(' ')?.toIntOrNull() ?: 1
+            val nextCseq = AtomicInteger(inviteCseq + 1)
+            val pracked = mutableSetOf<String>()
+
+            setResponseCallback(confCallId) { response ->
+                val cseqStr = response.headers["cseq"]?.getOrNull(0).orEmpty()
+                val respCseqMethod = cseqStr.substringAfter(' ', "")
+                if (respCseqMethod.equals("PRACK", ignoreCase = true) ||
+                    respCseqMethod.equals("SUBSCRIBE", ignoreCase = true) ||
+                    respCseqMethod.equals("REFER", ignoreCase = true)
+                ) {
+                    return@setResponseCallback false
+                }
+                when (response.statusCode) {
+                    in 100..199 -> {
+                        val rseq = response.headers["rseq"]?.getOrNull(0)
+                        if (rseq != null && pracked.add(rseq)) {
+                            val prackCseq = nextCseq.getAndIncrement()
+                            val prackHeaders = inviteCtx.baseHeaders - "content-type" - "content-length" +
+                                mapOf(
+                                    "to" to (response.headers["to"] ?: inviteCtx.baseHeaders["to"].orEmpty()),
+                                    "cseq" to listOf("$prackCseq PRACK"),
+                                    "rack" to listOf("$rseq $cseqStr"),
+                                )
+                            val prackReq = SipRequest(SipMethod.PRACK, confFactoryUri, prackHeaders)
+                            writeSipBytesWithFlush(socket.gWriter(), "conference PRACK", prackReq.toByteArray())
+                        }
+                        false
+                    }
+                    in 200..299 -> {
+                        val answer = try {
+                            parseOutgoingDialogSdpAnswer(
+                                response = response,
+                                rtpSocket = confRtpSocket,
+                                amrNbTrack = sdpOffer.amrNbTrack,
+                                dtmfNbTrack = sdpOffer.dtmfNbTrack,
+                            )
+                        } catch (t: Throwable) {
+                            Rlog.w(TAG, "Conference INVITE 200 OK SDP parse failed: callId=$confCallId", t)
+                            null
+                        }
+                        if (answer == null) {
+                            try { confRtpSocket.close() } catch (_: Throwable) {}
+                            conferenceMergeInProgress.set(false)
+                            onResult(false, null, emptyMap(), emptyList(), "Invalid conference SDP answer")
+                            return@setResponseCallback true
+                        }
+                        val confCall = buildOutgoingDialogCallFromSdpAnswer(
+                            response = response,
+                            myHeaders = inviteCtx.baseHeaders,
+                            rtpSocket = confRtpSocket,
+                            answer = answer,
+                            nextLocalCseqForDialog = nextCseq.get(),
+                        )
+                        val ackHeaders = localDialogHeadersForRequest(confCall, SipMethod.ACK) -
+                            "content-type" - "content-length" +
+                            mapOf("cseq" to listOf("$inviteCseq ACK"))
+                        val ackReq = SipRequest(SipMethod.ACK, confCall.remoteContact, ackHeaders)
+                        writeSipBytesWithFlush(socket.gWriter(), "conference INVITE ACK", ackReq.toByteArray())
+
+                        sendConferenceSubscribe(confCall)
+
+                        val activeReferTo = SipConferenceSupport.buildReferToInviteWithReplaces(activeTargetUri, activeReplaces)
+                        val heldReferTo = SipConferenceSupport.buildReferToInviteWithReplaces(heldTargetUri, heldReplaces)
+                        val remainingRefers = AtomicInteger(2)
+                        val succeededRefers = AtomicInteger(0)
+                        val finalized = AtomicBoolean(false)
+
+                        fun finishReferPhase() {
+                            if (!finalized.compareAndSet(false, true)) return
+                            if (succeededRefers.get() > 0) {
+                                mergedLegCallIds.add(activeId)
+                                mergedLegCallIds.add(heldId)
+                                mergedLegCalls[activeId] = active
+                                mergedLegCalls[heldId] = held
+
+                                val gen = callGeneration.incrementAndGet()
+                                callStopped.set(true)
+                                threadsStarted.set(false)
+                                heldForegroundCall = null
+                                pendingSwapHeldActiveCall = null
+                                currentCall = confCall
+                                activeConferenceCallId = confCallId
+                                callStopped.set(false)
+                                callStarted.set(true)
+                                if (threadsStarted.compareAndSet(false, true)) {
+                                    callDecodeThread()
+                                    callEncodeThread(callSnapshot = confCall)
+                                }
+                                val codecExtras = SipAudioCodecNegotiator.audioCodecExtras(confCall.audioCodec)
+                                val initialParticipants = listOf(
+                                    ConferenceParticipant(activeTargetUri, null, activeTargetUri, "connected"),
+                                    ConferenceParticipant(heldTargetUri, null, heldTargetUri, "connected"),
+                                )
+                                conferenceMergeInProgress.set(false)
+                                Rlog.i(TAG, "Conference merge established: confCallId=$confCallId gen=$gen")
+                                onResult(true, confCallId, codecExtras, initialParticipants, null)
+
+                                myHandler.postDelayed({
+                                    for (legId in listOf(activeId, heldId)) {
+                                        if (mergedLegCallIds.remove(legId)) {
+                                            mergedLegCalls.remove(legId)?.let { leg ->
+                                                Rlog.d(TAG, "Sending fallback BYE for merged leg: callId=$legId")
+                                                sendByeForCall(leg)
+                                                sessionRefresher.cancel(legId, "merged leg fallback BYE")
+                                                dispatcher.removeWriterForCallId(legId)
+                                                try { leg.rtpSocket.close() } catch (_: Throwable) {}
+                                            }
+                                        }
+                                    }
+                                }, 2500L)
+                            } else {
+                                sendByeForCall(confCall)
+                                try { confRtpSocket.close() } catch (_: Throwable) {}
+                                conferenceMergeInProgress.set(false)
+                                onResult(false, null, emptyMap(), emptyList(), "Conference REFER failed for both legs")
+                            }
+                        }
+
+                        fun onSingleReferResult(ok: Boolean) {
+                            if (ok) succeededRefers.incrementAndGet()
+                            if (remainingRefers.decrementAndGet() == 0) {
+                                finishReferPhase()
+                            }
+                        }
+
+                        if (!sendReferOnCall(confCall, activeReferTo, "active-leg") { ok, _ -> onSingleReferResult(ok) }) {
+                            onSingleReferResult(false)
+                        }
+                        if (!sendReferOnCall(confCall, heldReferTo, "held-leg") { ok, _ -> onSingleReferResult(ok) }) {
+                            onSingleReferResult(false)
+                        }
+                        true
+                    }
+                    else -> {
+                        Rlog.w(TAG, "Conference INVITE rejected: callId=$confCallId status=${response.statusCode} ${response.statusString}")
+                        try { confRtpSocket.close() } catch (_: Throwable) {}
+                        conferenceMergeInProgress.set(false)
+                        onResult(false, null, emptyMap(), emptyList(), "Conference INVITE rejected: ${response.statusCode}")
+                        true
+                    }
+                }
+            }
+
+            Rlog.i(TAG, "Sending conference factory INVITE: uri=$confFactoryUri callId=$confCallId")
+            if (!writeSipBytesWithFlush(
+                    mainSipWriterForOutbound("conference INVITE"),
+                    "conference INVITE",
+                    inviteCtx.request.toByteArray(),
+                )
+            ) {
+                removeResponseCallback(confCallId)
+                try { confRtpSocket.close() } catch (_: Throwable) {}
+                conferenceMergeInProgress.set(false)
+                onResult(false, null, emptyMap(), emptyList(), "Conference INVITE write failed")
+            }
+        }
+    }
+
+    fun inviteConferenceParticipants(
+        confCallId: String,
+        participants: List<String>,
+        onComplete: (Boolean) -> Unit,
+    ) {
+        thread {
+            val confCall = listOfNotNull(currentCall, heldForegroundCall)
+                .firstOrNull { it.callIdOrEmpty() == confCallId }
+            if (confCall == null || participants.isEmpty()) {
+                onComplete(false)
+                return@thread
+            }
+            val remaining = AtomicInteger(participants.size)
+            val anySuccess = AtomicBoolean(false)
+            for (raw in participants) {
+                val uri = SipConferenceSupport.normalizeParticipantTargetUri(raw, realm)
+                val referTo = SipConferenceSupport.buildReferToInvite(uri)
+                if (!sendReferOnCall(confCall, referTo, "invite-$raw") { ok, _ ->
+                        if (ok) anySuccess.set(true)
+                        if (remaining.decrementAndGet() == 0) onComplete(anySuccess.get())
+                    }
+                ) {
+                    if (remaining.decrementAndGet() == 0) onComplete(anySuccess.get())
+                }
+            }
+        }
+    }
+
+    fun removeConferenceParticipants(
+        confCallId: String,
+        participants: List<String>,
+        onComplete: (Boolean) -> Unit,
+    ) {
+        thread {
+            val confCall = listOfNotNull(currentCall, heldForegroundCall)
+                .firstOrNull { it.callIdOrEmpty() == confCallId }
+            if (confCall == null || participants.isEmpty()) {
+                onComplete(false)
+                return@thread
+            }
+            val remaining = AtomicInteger(participants.size)
+            val anySuccess = AtomicBoolean(false)
+            for (raw in participants) {
+                val uri = SipConferenceSupport.normalizeParticipantTargetUri(raw, realm)
+                val referTo = SipConferenceSupport.buildReferToBye(uri)
+                if (!sendReferOnCall(confCall, referTo, "remove-$raw") { ok, _ ->
+                        if (ok) anySuccess.set(true)
+                        if (remaining.decrementAndGet() == 0) onComplete(anySuccess.get())
+                    }
+                ) {
+                    if (remaining.decrementAndGet() == 0) onComplete(anySuccess.get())
+                }
+            }
+        }
+    }
+
 }

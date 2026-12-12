@@ -13,6 +13,8 @@ import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import android.telephony.ims.ImsCallProfile
 import android.telephony.ims.ImsCallSessionListener
+import android.telephony.ims.ImsConferenceState
+import me.phh.sip.ConferenceParticipant
 import android.telephony.ims.ImsReasonInfo
 import android.telephony.ims.stub.ImsRegistrationImplBase.REGISTRATION_TECH_IWLAN
 import android.telephony.ims.ImsStreamMediaProfile
@@ -237,6 +239,8 @@ class PhhMmTelFeature(
     lateinit var sipHandler: SipHandler
     private var sipHandlerSubId = SubscriptionManager.INVALID_SUBSCRIPTION_ID
     private var outgoingCallListener: ImsCallSessionListener? = null
+    @Volatile
+    private var activeConferenceSession: ConferenceCallSession? = null
     private var outgoingCallActive = false
     private var outgoingCallSipCallId: String? = null
     private var outgoingCallProgressReported = false
@@ -759,22 +763,7 @@ class PhhMmTelFeature(
             }
 
             override fun merge() {
-                Rlog.w(
-                    TAG,
-                    "Outgoing call merge/conference requested, but SIP conferencing is not implemented; " +
-                        "reporting merge failure to clear Telecom merge state: callId=$outgoingCallSipCallId",
-                )
-                if (this::mListener.isInitialized) {
-                    mListener.callSessionMergeFailed(
-                        ImsReasonInfo(
-                            ImsReasonInfo.CODE_NETWORK_REJECT,
-                            0,
-                            "IMS conference merge not implemented",
-                        ),
-                    )
-                } else {
-                    Rlog.w(TAG, "No outgoing call listener while reporting merge failure")
-                }
+                startConferenceMerge(if (this::mListener.isInitialized) mListener else null)
             }
 
             override fun sendDtmf(c: Char, result: Message?) {
@@ -1243,18 +1232,7 @@ sipHandler.imsFailureCallback = {
                 }
 
                 override fun merge() {
-                    Rlog.w(
-                        TAG,
-                        "Incoming call merge/conference requested, but SIP conferencing is not implemented; " +
-                            "reporting merge failure to clear Telecom merge state: callId=$incomingCallId",
-                    )
-                    sessionListener?.callSessionMergeFailed(
-                        ImsReasonInfo(
-                            ImsReasonInfo.CODE_NETWORK_REJECT,
-                            0,
-                            "IMS conference merge not implemented",
-                        ),
-                    )
+                    startConferenceMerge(sessionListener)
                 }
 
 
@@ -1345,10 +1323,23 @@ sipHandler.imsFailureCallback = {
             }
         }
 
+        sipHandler.onConferenceStateUpdated = { callId, participants ->
+            val conf = activeConferenceSession
+            if (conf != null && conf.sipCallId == callId) {
+                conf.notifyConferenceState(participants)
+            }
+        }
+
         sipHandler.onRemoteCallHoldStateChanged = remoteHoldState@{ _: Object, extras: Map<String, String>, held: Boolean ->
             val callId = extras["call-id"]?.takeIf { it.isNotBlank() }
             if (callId == null) {
                 Rlog.w(TAG, "Remote hold state changed without Call-ID: extras=$extras held=$held")
+                return@remoteHoldState
+            }
+
+            val conf = activeConferenceSession
+            if (conf != null && callId == conf.sipCallId) {
+                conf.onRemoteHoldState(extras, held)
                 return@remoteHoldState
             }
 
@@ -1385,12 +1376,18 @@ sipHandler.imsFailureCallback = {
             }
         }
 
-        sipHandler.onCancelledCall = { param: Object, reason: String, map: Map<String, String> ->
+        sipHandler.onCancelledCall = onCancelledCall@{ param: Object, reason: String, map: Map<String, String> ->
             Rlog.d(TAG, "Cancelling call")
             val reasonInfo = cancelledReasonInfo(map)
             val cancelledCallId = map["call-id"]?.takeIf { it.isNotBlank() }
             val callStartFailed = map["callStartFailed"] == "true"
             val outgoingCall = map["outgoingCall"] == "true"
+            val conf = activeConferenceSession
+            if (conf != null && cancelledCallId != null && cancelledCallId == conf.sipCallId) {
+                conf.onRemoteTerminated(reasonInfo)
+                activeConferenceSession = null
+                return@onCancelledCall
+            }
             val matchesOutgoingCall =
                 outgoingCallActive &&
                     (cancelledCallId == null ||
@@ -1513,4 +1510,232 @@ sipHandler.imsFailureCallback = {
         }
         return 0 /* PROCESS_CALL_IMS */
     }
+
+    private fun toImsConferenceState(participants: List<ConferenceParticipant>): ImsConferenceState {
+        val state = ImsConferenceState()
+        for (p in participants) {
+            val bundle = Bundle().apply {
+                putString(ImsConferenceState.USER, p.entity)
+                putString(ImsConferenceState.ENDPOINT, p.endpoint ?: p.entity)
+                if (!p.displayText.isNullOrEmpty()) {
+                    putString(ImsConferenceState.DISPLAY_TEXT, p.displayText)
+                }
+                putString(ImsConferenceState.STATUS, p.status)
+            }
+            state.mParticipants[p.entity] = bundle
+        }
+        return state
+    }
+
+    private fun startConferenceMerge(hostListener: ImsCallSessionListener?) {
+        if (hostListener == null) {
+            Rlog.w(TAG, "Cannot start conference merge without host ImsCallSessionListener")
+            return
+        }
+        val confSession = ConferenceCallSession()
+        activeConferenceSession = confSession
+        Rlog.i(TAG, "Starting IMS conference merge; notifying callSessionMergeStarted")
+        hostListener.callSessionMergeStarted(confSession, confSession.currentCallProfile)
+
+        sipHandler.mergeConference { success, confCallId, codecExtras, initialParticipants, errorReason ->
+            if (success && confCallId != null) {
+                confSession.bindToSipCall(confCallId, codecExtras)
+                outgoingCallActive = false
+                outgoingCallSipCallId = null
+                outgoingCallListener = null
+                outgoingCallSessionStateReporter = null
+                outgoingCallAutoResumeReporter = null
+                outgoingCallRemoteHoldReporter = null
+                synchronized(incomingCallListenersLock) {
+                    incomingCallListenersByCallId.clear()
+                    incomingCallProfilesByCallId.clear()
+                    incomingCallConnectedReportersByCallId.clear()
+                    lastIncomingCallListener = null
+                }
+                Rlog.i(TAG, "IMS conference merge complete: confCallId=$confCallId")
+                hostListener.callSessionMergeComplete(confSession)
+                if (initialParticipants.isNotEmpty()) {
+                    confSession.notifyConferenceState(initialParticipants)
+                }
+            } else {
+                Rlog.w(TAG, "IMS conference merge failed: $errorReason")
+                if (activeConferenceSession === confSession) {
+                    activeConferenceSession = null
+                }
+                confSession.mState = ImsCallSessionImplBase.State.TERMINATED
+                hostListener.callSessionMergeFailed(
+                    ImsReasonInfo(
+                        ImsReasonInfo.CODE_NETWORK_REJECT,
+                        0,
+                        errorReason ?: "Conference merge failed",
+                    ),
+                )
+            }
+        }
+    }
+
+    private inner class ConferenceCallSession : ImsCallSessionImplBase() {
+        private val fallbackId = randomBytes(12).toHex()
+        @Volatile
+        var sipCallId: String? = null
+        @Volatile
+        var mState = State.ESTABLISHING
+        private var mListener: ImsCallSessionListener? = null
+        var currentCallProfile: ImsCallProfile = makeVoiceCallProfile().apply {
+            setCallExtraBoolean("conference", true)
+        }
+
+        fun bindToSipCall(callId: String, codecExtras: Map<String, String>) {
+            sipCallId = callId
+            mState = State.ESTABLISHED
+            currentCallProfile = makeVoiceCallProfile(
+                audioQuality = audioQualityFromSipExtras(codecExtras),
+            ).apply {
+                setCallExtraBoolean("conference", true)
+            }
+        }
+
+        fun notifyConferenceState(participants: List<ConferenceParticipant>) {
+            mListener?.callSessionConferenceStateUpdated(toImsConferenceState(participants))
+        }
+
+        fun onRemoteHoldState(extras: Map<String, String>, held: Boolean) {
+            val profile = makeVoiceCallProfile(
+                audioQuality = audioQualityFromSipExtras(extras),
+            ).apply {
+                setCallExtraBoolean("conference", true)
+                mMediaProfile.mAudioDirection = if (held) {
+                    ImsStreamMediaProfile.DIRECTION_INACTIVE
+                } else {
+                    ImsStreamMediaProfile.DIRECTION_SEND_RECEIVE
+                }
+            }
+            currentCallProfile = profile
+            if (held) {
+                mListener?.callSessionHoldReceived(profile)
+            } else {
+                mListener?.callSessionResumeReceived(profile)
+            }
+        }
+
+        fun onRemoteTerminated(reasonInfo: ImsReasonInfo) {
+            if (mState == State.TERMINATED) return
+            mState = State.TERMINATED
+            mListener?.callSessionTerminated(reasonInfo)
+        }
+
+        override fun getCallId(): String = sipCallId ?: fallbackId
+        override fun getState(): Int = mState
+        override fun getCallProfile(): ImsCallProfile = currentCallProfile
+        override fun getLocalCallProfile(): ImsCallProfile = currentCallProfile
+        override fun getRemoteCallProfile(): ImsCallProfile = currentCallProfile
+        override fun isMultiparty(): Boolean = true
+        override fun isInCall(): Boolean =
+            mState != State.IDLE && mState != State.INVALID && mState != State.TERMINATED
+
+        override fun setListener(listener: ImsCallSessionListener) {
+            mListener = listener
+        }
+
+        override fun close() {
+            Rlog.d(TAG, "Closing conference call session callId=${getCallId()}")
+        }
+
+        override fun hold(profile: ImsStreamMediaProfile) {
+            val callId = sipCallId
+            sipHandler.holdForegroundCallForWaiting(
+                callId = callId,
+                moveToPendingSwapSlot = true,
+            ) { success ->
+                if (success) {
+                    currentCallProfile.mMediaProfile.mAudioDirection = ImsStreamMediaProfile.DIRECTION_INACTIVE
+                    mListener?.callSessionHeld(currentCallProfile)
+                } else {
+                    mListener?.callSessionHoldFailed(
+                        ImsReasonInfo(ImsReasonInfo.CODE_NETWORK_REJECT, 0, "Conference hold failed"),
+                    )
+                }
+            }
+        }
+
+        override fun resume(profile: ImsStreamMediaProfile) {
+            val callId = sipCallId
+            sipHandler.resumeHeldForegroundCallForWaiting(callId) { success ->
+                if (success) {
+                    currentCallProfile.mMediaProfile.mAudioDirection = ImsStreamMediaProfile.DIRECTION_SEND_RECEIVE
+                    mListener?.callSessionResumed(currentCallProfile)
+                } else {
+                    mListener?.callSessionResumeFailed(
+                        ImsReasonInfo(ImsReasonInfo.CODE_NETWORK_REJECT, 0, "Conference resume failed"),
+                    )
+                }
+            }
+        }
+
+        override fun inviteParticipants(participants: Array<out String>) {
+            val callId = sipCallId ?: run {
+                mListener?.callSessionInviteParticipantsRequestFailed(
+                    ImsReasonInfo(ImsReasonInfo.CODE_NETWORK_REJECT, 0, "Conference not active"),
+                )
+                return
+            }
+            sipHandler.inviteConferenceParticipants(callId, participants.toList()) { ok ->
+                if (ok) {
+                    mListener?.callSessionInviteParticipantsRequestDelivered()
+                } else {
+                    mListener?.callSessionInviteParticipantsRequestFailed(
+                        ImsReasonInfo(ImsReasonInfo.CODE_NETWORK_REJECT, 0, "Invite participant failed"),
+                    )
+                }
+            }
+        }
+
+        override fun removeParticipants(participants: Array<out String>) {
+            val callId = sipCallId ?: run {
+                mListener?.callSessionRemoveParticipantsRequestFailed(
+                    ImsReasonInfo(ImsReasonInfo.CODE_NETWORK_REJECT, 0, "Conference not active"),
+                )
+                return
+            }
+            sipHandler.removeConferenceParticipants(callId, participants.toList()) { ok ->
+                if (ok) {
+                    mListener?.callSessionRemoveParticipantsRequestDelivered()
+                } else {
+                    mListener?.callSessionRemoveParticipantsRequestFailed(
+                        ImsReasonInfo(ImsReasonInfo.CODE_NETWORK_REJECT, 0, "Remove participant failed"),
+                    )
+                }
+            }
+        }
+
+        override fun sendDtmf(c: Char, result: Message?) {
+            sipHandler.sendDtmf(c)
+            result?.sendToTarget()
+        }
+
+        override fun startDtmf(c: Char) {
+            sipHandler.sendDtmf(c)
+        }
+
+        override fun stopDtmf() {}
+
+        override fun terminate(reason: Int) {
+            if (mState == State.TERMINATED) return
+            mState = State.TERMINATED
+            if (activeConferenceSession === this) {
+                activeConferenceSession = null
+            }
+            val reasonInfo = ImsReasonInfo(ImsReasonInfo.CODE_USER_TERMINATED, reason)
+            try {
+                mListener?.callSessionTerminated(reasonInfo)
+            } catch (t: Throwable) {
+                Rlog.e(TAG, "callSessionTerminated error during conference terminate", t)
+            }
+            val callId = sipCallId
+            sipHandler.myHandler.post {
+                sipHandler.terminateCall(callId)
+            }
+        }
+    }
+
 }

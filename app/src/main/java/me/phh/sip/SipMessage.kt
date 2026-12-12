@@ -17,6 +17,7 @@ enum class SipMethod {
     MESSAGE,
     UPDATE,
     NOTIFY,
+    REFER,
 }
 
 typealias SipStatusCode = Int
@@ -384,7 +385,8 @@ fun SipReader.parseMessage(): SipMessage? {
         "OPTIONS",
         "MESSAGE",
         "UPDATE",
-        "NOTIFY" -> {
+        "NOTIFY",
+        "REFER" -> {
             if (firstLineSplit.size != 3 || firstLineSplit[2] != "SIP/2.0") {
                 throw SipParseException("Malformed SIP request line")
             }

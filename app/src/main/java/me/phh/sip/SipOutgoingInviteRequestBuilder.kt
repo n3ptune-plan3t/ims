@@ -335,4 +335,60 @@ internal object SipOutgoingInviteRequestBuilder {
             normalizedPhoneNumber = baseRequestContext.normalizedPhoneNumber,
         )
     }
+
+    fun buildConferenceInvite(
+        logTag: String,
+        conferenceFactoryUri: String,
+        outgoingInviteBody: ByteArray,
+        carrierSettings: SipCarrierSettings,
+        realm: String,
+        registrationTech: Int,
+        mySip: String,
+        myTel: String,
+        imei: String,
+        commonHeaders: Map<String, List<String>>,
+        localEndpoint: String,
+        transport: String,
+        sessionExpiresSeconds: Int,
+        minSeSeconds: Int,
+        generatedCallIdHeaders: Map<String, List<String>>,
+        accessNetworkHeaders: SipHeadersMap = emptyMap(),
+        preconditionEnabled: Boolean = false,
+        supportSecurityAgreement: Boolean = true,
+    ): OutgoingInviteRequestContext {
+        val baseRequestContext = buildBaseRequestContext(
+            logTag = logTag,
+            phoneNumber = conferenceFactoryUri,
+            normalizedPhoneNumber = "+0",
+            carrierSettings = carrierSettings,
+            realm = realm,
+            registrationTech = registrationTech,
+            mySip = mySip,
+            myTel = myTel,
+            imei = imei,
+            commonHeaders = commonHeaders,
+            localEndpoint = localEndpoint,
+            transport = transport,
+            sessionExpiresSeconds = sessionExpiresSeconds,
+            minSeSeconds = minSeSeconds,
+            generatedCallIdHeaders = generatedCallIdHeaders,
+            accessNetworkHeaders = accessNetworkHeaders,
+            preconditionEnabled = preconditionEnabled,
+            supportSecurityAgreement = supportSecurityAgreement,
+        )
+        val headers = baseRequestContext.baseHeaders + ("to" to listOf("<$conferenceFactoryUri>"))
+        val request = SipRequest(
+            SipMethod.INVITE,
+            conferenceFactoryUri,
+            headers,
+            outgoingInviteBody,
+        )
+        return OutgoingInviteRequestContext(
+            request = request,
+            baseHeaders = headers,
+            targetUri = conferenceFactoryUri,
+            telUri = conferenceFactoryUri,
+            normalizedPhoneNumber = conferenceFactoryUri,
+        )
+    }
 }
