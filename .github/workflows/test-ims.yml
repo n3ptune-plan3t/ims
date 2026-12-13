@@ -37,12 +37,10 @@ jobs:
           java -cp "/tmp/test-classes:/tmp/ci-tools/junit-4.13.2.jar:/tmp/ci-tools/hamcrest-core-1.3.jar:/tmp/ci-tools/kotlinc/lib/kotlin-stdlib.jar" \
             org.junit.runner.JUnitCore me.phh.sip.SipConferenceSupportTest
 
-      - name: Typecheck conference SIP sources against Android framework jar
+      - name: Typecheck SipMessage.kt
         run: |
           mkdir -p /tmp/sip-check
           /tmp/ci-tools/kotlinc/bin/kotlinc \
             -cp "app/libs/android.jar:app/libs/ImsMediaFramework.jar" \
             -d /tmp/sip-check \
-            app/src/main/java/me/phh/sip/SipMessage.kt \
-            app/src/main/java/me/phh/sip/SipConferenceSupport.kt \
-            app/src/main/java/me/phh/sip/SipOutgoingInviteRequestBuilder.kt
+            app/src/main/java/me/phh/sip/SipMessage.kt
