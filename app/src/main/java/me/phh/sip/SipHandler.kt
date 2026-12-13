@@ -4540,6 +4540,8 @@ fun onWfcDisabled(reason: String) {
     private var activeConferenceCallId: String? = null
     private val mergedLegCallIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val mergedLegCalls = java.util.concurrent.ConcurrentHashMap<String, Call>()
+    private val conferenceParticipantsByCallId =
+        java.util.concurrent.ConcurrentHashMap<String, List<ConferenceParticipant>>()
     private fun logDuplicateOutgoingConnectedOnce(callId: String, reason: String) {
         val key = "${callId.ifBlank { "<blank>" }}|$reason"
         if (!outgoingConnectedDuplicateLogKeys.add(key)) return
@@ -9060,10 +9062,17 @@ fun onWfcDisabled(reason: String) {
         val contentType = request.headers["content-type"]?.getOrNull(0)?.lowercase()?.substringBefore(';')?.trim().orEmpty()
         if (event == "conference" || contentType == "application/conference-info+xml") {
             val xml = String(request.body, Charsets.UTF_8)
-            val participants = SipConferenceSupport.parseConferenceInfoXml(xml)
-            Rlog.i(TAG, "NOTIFY conference-info received: callId=$callId participants=${participants.size}")
-            if (callId.isNotEmpty() && participants.isNotEmpty()) {
-                onConferenceStateUpdated?.invoke(callId, participants)
+            val update = SipConferenceSupport.parseConferenceInfoDocument(xml)
+            val existing = conferenceParticipantsByCallId[callId].orEmpty()
+            val merged = SipConferenceSupport.mergeConferenceParticipants(existing, update)
+            Rlog.i(
+                TAG,
+                "NOTIFY conference-info received: callId=$callId state=${update.state} " +
+                    "delta=${update.participants.size} total=${merged.size}",
+            )
+            if (callId.isNotEmpty() && merged.isNotEmpty()) {
+                conferenceParticipantsByCallId[callId] = merged
+                onConferenceStateUpdated?.invoke(callId, merged)
             }
         } else if (event == "refer" || contentType == "message/sipfrag") {
             val frag = String(request.body, Charsets.US_ASCII)
@@ -9091,12 +9100,13 @@ fun onWfcDisabled(reason: String) {
         onComplete: (Boolean, Int) -> Unit,
     ): Boolean {
         val callId = call.callIdOrEmpty()
+        // RFC 3515: REFER must NOT include an Event header (Event: refer belongs only in NOTIFY).
         val headers = localDialogHeadersForRequest(call, SipMethod.REFER) -
             "content-length" +
             mapOf(
                 "refer-to" to listOf(referTo),
                 "referred-by" to listOf("<$mySip>"),
-                "event" to listOf("refer"),
+                "p-preferred-identity" to listOf("<$mySip>"),
                 "accept-contact" to listOf("*;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\""),
             )
         val referCseq = headers["cseq"]?.getOrNull(0)?.substringBefore(' ')?.toIntOrNull()
@@ -9118,7 +9128,13 @@ fun onWfcDisabled(reason: String) {
             }
         }
         Rlog.i(TAG, "Sending REFER ($label): callId=$callId cseq=$referCseq referTo=$referTo")
-        return writeSipBytesWithFlush(socket.gWriter(), "conference REFER ($label)", req.toByteArray())
+        val writer = try {
+            mainSipWriterForOutbound("conference REFER ($label)")
+        } catch (t: Throwable) {
+            Rlog.w(TAG, "No SIP writer for conference REFER ($label)", t)
+            return false
+        }
+        return writeSipBytesWithFlush(writer, "conference REFER ($label)", req.toByteArray())
     }
 
     private fun sendConferenceSubscribe(confCall: Call) {
@@ -9126,6 +9142,7 @@ fun onWfcDisabled(reason: String) {
         val headers = localDialogHeadersForRequest(confCall, SipMethod.SUBSCRIBE) -
             "content-length" +
             mapOf(
+                "p-preferred-identity" to listOf("<$mySip>"),
                 "event" to listOf("conference"),
                 "accept" to listOf("application/conference-info+xml"),
                 "expires" to listOf("3600"),
@@ -9136,7 +9153,13 @@ fun onWfcDisabled(reason: String) {
             Rlog.d(TAG, "Conference SUBSCRIBE response: callId=$callId status=${response.statusCode}")
             response.statusCode >= 200
         }
-        writeSipBytesWithFlush(socket.gWriter(), "conference SUBSCRIBE", req.toByteArray())
+        val writer = try {
+            mainSipWriterForOutbound("conference SUBSCRIBE")
+        } catch (t: Throwable) {
+            Rlog.w(TAG, "No SIP writer for conference SUBSCRIBE", t)
+            return
+        }
+        writeSipBytesWithFlush(writer, "conference SUBSCRIBE", req.toByteArray())
     }
 
     fun mergeConference(
@@ -9160,6 +9183,19 @@ fun onWfcDisabled(reason: String) {
                 return@thread
             }
 
+            val mergeCompleted = AtomicBoolean(false)
+            fun completeOnce(
+                success: Boolean,
+                confCallId: String?,
+                codecExtras: Map<String, String>,
+                initialParticipants: List<ConferenceParticipant>,
+                errorReason: String?,
+            ) {
+                if (!mergeCompleted.compareAndSet(false, true)) return
+                conferenceMergeInProgress.set(false)
+                onResult(success, confCallId, codecExtras, initialParticipants, errorReason)
+            }
+
             val activeId = active.callIdOrEmpty()
             val heldId = held.callIdOrEmpty()
             val activeReplaces = SipConferenceSupport.buildReplacesValue(
@@ -9175,8 +9211,7 @@ fun onWfcDisabled(reason: String) {
                 toHeader = held.callHeaders["to"]?.getOrNull(0).orEmpty(),
             )
             if (activeReplaces == null || heldReplaces == null) {
-                conferenceMergeInProgress.set(false)
-                onResult(false, null, emptyMap(), emptyList(), "Missing dialog tags for Replaces")
+                completeOnce(false, null, emptyMap(), emptyList(), "Missing dialog tags for Replaces")
                 return@thread
             }
 
@@ -9184,8 +9219,7 @@ fun onWfcDisabled(reason: String) {
             val heldTargetUri = extractConferenceParticipantUri(held)
             val confRtpSocket = createOutgoingCallRtpSocket()
             if (confRtpSocket == null) {
-                conferenceMergeInProgress.set(false)
-                onResult(false, null, emptyMap(), emptyList(), "Failed to allocate conference RTP socket")
+                completeOnce(false, null, emptyMap(), emptyList(), "Failed to allocate conference RTP socket")
                 return@thread
             }
 
@@ -9231,6 +9265,16 @@ fun onWfcDisabled(reason: String) {
             val nextCseq = AtomicInteger(inviteCseq + 1)
             val pracked = mutableSetOf<String>()
 
+            // Watchdog so a silent drop on INVITE or REFER never leaves Telecom stuck in "Merging..."
+            myHandler.postDelayed({
+                if (!mergeCompleted.get()) {
+                    Rlog.w(TAG, "Conference merge timed out after 15s: confCallId=$confCallId")
+                    removeResponseCallback(confCallId)
+                    try { confRtpSocket.close() } catch (_: Throwable) {}
+                    completeOnce(false, null, emptyMap(), emptyList(), "Conference merge timed out")
+                }
+            }, 15_000L)
+
             setResponseCallback(confCallId) { response ->
                 val cseqStr = response.headers["cseq"]?.getOrNull(0).orEmpty()
                 val respCseqMethod = cseqStr.substringAfter(' ', "")
@@ -9257,6 +9301,9 @@ fun onWfcDisabled(reason: String) {
                         false
                     }
                     in 200..299 -> {
+                        if (mergeCompleted.get()) {
+                            return@setResponseCallback true
+                        }
                         val answer = try {
                             parseOutgoingDialogSdpAnswer(
                                 response = response,
@@ -9270,8 +9317,7 @@ fun onWfcDisabled(reason: String) {
                         }
                         if (answer == null) {
                             try { confRtpSocket.close() } catch (_: Throwable) {}
-                            conferenceMergeInProgress.set(false)
-                            onResult(false, null, emptyMap(), emptyList(), "Invalid conference SDP answer")
+                            completeOnce(false, null, emptyMap(), emptyList(), "Invalid conference SDP answer")
                             return@setResponseCallback true
                         }
                         val confCall = buildOutgoingDialogCallFromSdpAnswer(
@@ -9289,14 +9335,22 @@ fun onWfcDisabled(reason: String) {
 
                         sendConferenceSubscribe(confCall)
 
-                        val activeReferTo = SipConferenceSupport.buildReferToInviteWithReplaces(activeTargetUri, activeReplaces)
-                        val heldReferTo = SipConferenceSupport.buildReferToInviteWithReplaces(heldTargetUri, heldReplaces)
-                        val remainingRefers = AtomicInteger(2)
+                        val activeReferTo = SipConferenceSupport.buildReferToInviteWithReplaces(
+                            targetUri = activeTargetUri,
+                            replacesValue = activeReplaces,
+                            realm = realm,
+                        )
+                        val heldReferTo = SipConferenceSupport.buildReferToInviteWithReplaces(
+                            targetUri = heldTargetUri,
+                            replacesValue = heldReplaces,
+                            realm = realm,
+                        )
                         val succeededRefers = AtomicInteger(0)
                         val finalized = AtomicBoolean(false)
 
                         fun finishReferPhase() {
                             if (!finalized.compareAndSet(false, true)) return
+                            if (mergeCompleted.get()) return
                             if (succeededRefers.get() > 0) {
                                 mergedLegCallIds.add(activeId)
                                 mergedLegCallIds.add(heldId)
@@ -9306,24 +9360,33 @@ fun onWfcDisabled(reason: String) {
                                 val gen = callGeneration.incrementAndGet()
                                 callStopped.set(true)
                                 threadsStarted.set(false)
+                                // Unblock the old active decode thread cleanly before starting conference audio.
+                                try { active.rtpSocket.close() } catch (_: Throwable) {}
                                 heldForegroundCall = null
                                 pendingSwapHeldActiveCall = null
                                 currentCall = confCall
                                 activeConferenceCallId = confCallId
-                                callStopped.set(false)
-                                callStarted.set(true)
-                                if (threadsStarted.compareAndSet(false, true)) {
-                                    callDecodeThread()
-                                    callEncodeThread(callSnapshot = confCall)
-                                }
+
                                 val codecExtras = SipAudioCodecNegotiator.audioCodecExtras(confCall.audioCodec)
                                 val initialParticipants = listOf(
                                     ConferenceParticipant(activeTargetUri, null, activeTargetUri, "connected"),
                                     ConferenceParticipant(heldTargetUri, null, heldTargetUri, "connected"),
                                 )
-                                conferenceMergeInProgress.set(false)
+                                conferenceParticipantsByCallId[confCallId] = initialParticipants
                                 Rlog.i(TAG, "Conference merge established: confCallId=$confCallId gen=$gen")
-                                onResult(true, confCallId, codecExtras, initialParticipants, null)
+                                completeOnce(true, confCallId, codecExtras, initialParticipants, null)
+
+                                // Give old media threads 150ms to exit cleanly before starting conference RTP threads.
+                                myHandler.postDelayed({
+                                    if (currentCall === confCall && callGeneration.get() == gen) {
+                                        callStopped.set(false)
+                                        callStarted.set(true)
+                                        if (threadsStarted.compareAndSet(false, true)) {
+                                            callDecodeThread()
+                                            callEncodeThread(callSnapshot = confCall)
+                                        }
+                                    }
+                                }, 150L)
 
                                 myHandler.postDelayed({
                                     for (legId in listOf(activeId, heldId)) {
@@ -9341,47 +9404,57 @@ fun onWfcDisabled(reason: String) {
                             } else {
                                 sendByeForCall(confCall)
                                 try { confRtpSocket.close() } catch (_: Throwable) {}
-                                conferenceMergeInProgress.set(false)
-                                onResult(false, null, emptyMap(), emptyList(), "Conference REFER failed for both legs")
+                                completeOnce(false, null, emptyMap(), emptyList(), "Conference REFER failed for both legs")
                             }
                         }
 
-                        fun onSingleReferResult(ok: Boolean) {
-                            if (ok) succeededRefers.incrementAndGet()
-                            if (remainingRefers.decrementAndGet() == 0) {
+                        // Send REFERs sequentially (active-leg -> held-leg) to avoid 491 Request Pending on IMS TAS.
+                        fun sendHeldRefer() {
+                            if (!sendReferOnCall(confCall, heldReferTo, "held-leg") { ok, _ ->
+                                    if (ok) succeededRefers.incrementAndGet()
+                                    finishReferPhase()
+                                }
+                            ) {
                                 finishReferPhase()
                             }
                         }
 
-                        if (!sendReferOnCall(confCall, activeReferTo, "active-leg") { ok, _ -> onSingleReferResult(ok) }) {
-                            onSingleReferResult(false)
-                        }
-                        if (!sendReferOnCall(confCall, heldReferTo, "held-leg") { ok, _ -> onSingleReferResult(ok) }) {
-                            onSingleReferResult(false)
+                        if (!sendReferOnCall(confCall, activeReferTo, "active-leg") { ok, _ ->
+                                if (ok) succeededRefers.incrementAndGet()
+                                sendHeldRefer()
+                            }
+                        ) {
+                            sendHeldRefer()
                         }
                         true
                     }
                     else -> {
                         Rlog.w(TAG, "Conference INVITE rejected: callId=$confCallId status=${response.statusCode} ${response.statusString}")
                         try { confRtpSocket.close() } catch (_: Throwable) {}
-                        conferenceMergeInProgress.set(false)
-                        onResult(false, null, emptyMap(), emptyList(), "Conference INVITE rejected: ${response.statusCode}")
+                        completeOnce(false, null, emptyMap(), emptyList(), "Conference INVITE rejected: ${response.statusCode}")
                         true
                     }
                 }
             }
 
             Rlog.i(TAG, "Sending conference factory INVITE: uri=$confFactoryUri callId=$confCallId")
+            val inviteWriter = try {
+                mainSipWriterForOutbound("conference INVITE")
+            } catch (t: Throwable) {
+                removeResponseCallback(confCallId)
+                try { confRtpSocket.close() } catch (_: Throwable) {}
+                completeOnce(false, null, emptyMap(), emptyList(), "Conference INVITE writer unavailable")
+                return@thread
+            }
             if (!writeSipBytesWithFlush(
-                    mainSipWriterForOutbound("conference INVITE"),
+                    inviteWriter,
                     "conference INVITE",
                     inviteCtx.request.toByteArray(),
                 )
             ) {
                 removeResponseCallback(confCallId)
                 try { confRtpSocket.close() } catch (_: Throwable) {}
-                conferenceMergeInProgress.set(false)
-                onResult(false, null, emptyMap(), emptyList(), "Conference INVITE write failed")
+                completeOnce(false, null, emptyMap(), emptyList(), "Conference INVITE write failed")
             }
         }
     }
@@ -9398,19 +9471,24 @@ fun onWfcDisabled(reason: String) {
                 onComplete(false)
                 return@thread
             }
-            val remaining = AtomicInteger(participants.size)
             val anySuccess = AtomicBoolean(false)
-            for (raw in participants) {
+            fun sendNext(index: Int) {
+                if (index >= participants.size) {
+                    onComplete(anySuccess.get())
+                    return
+                }
+                val raw = participants[index]
                 val uri = SipConferenceSupport.normalizeParticipantTargetUri(raw, realm)
                 val referTo = SipConferenceSupport.buildReferToInvite(uri)
                 if (!sendReferOnCall(confCall, referTo, "invite-$raw") { ok, _ ->
                         if (ok) anySuccess.set(true)
-                        if (remaining.decrementAndGet() == 0) onComplete(anySuccess.get())
+                        sendNext(index + 1)
                     }
                 ) {
-                    if (remaining.decrementAndGet() == 0) onComplete(anySuccess.get())
+                    sendNext(index + 1)
                 }
             }
+            sendNext(0)
         }
     }
 
@@ -9426,19 +9504,24 @@ fun onWfcDisabled(reason: String) {
                 onComplete(false)
                 return@thread
             }
-            val remaining = AtomicInteger(participants.size)
             val anySuccess = AtomicBoolean(false)
-            for (raw in participants) {
+            fun sendNext(index: Int) {
+                if (index >= participants.size) {
+                    onComplete(anySuccess.get())
+                    return
+                }
+                val raw = participants[index]
                 val uri = SipConferenceSupport.normalizeParticipantTargetUri(raw, realm)
-                val referTo = SipConferenceSupport.buildReferToBye(uri)
+                val referTo = SipConferenceSupport.buildReferToBye(uri, realm)
                 if (!sendReferOnCall(confCall, referTo, "remove-$raw") { ok, _ ->
                         if (ok) anySuccess.set(true)
-                        if (remaining.decrementAndGet() == 0) onComplete(anySuccess.get())
+                        sendNext(index + 1)
                     }
                 ) {
-                    if (remaining.decrementAndGet() == 0) onComplete(anySuccess.get())
+                    sendNext(index + 1)
                 }
             }
+            sendNext(0)
         }
     }
 

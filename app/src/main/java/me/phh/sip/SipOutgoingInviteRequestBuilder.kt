@@ -376,7 +376,19 @@ internal object SipOutgoingInviteRequestBuilder {
             preconditionEnabled = preconditionEnabled,
             supportSecurityAgreement = supportSecurityAgreement,
         )
-        val headers = baseRequestContext.baseHeaders + ("to" to listOf("<$conferenceFactoryUri>"))
+        val existingSupported = baseRequestContext.baseHeaders["supported"]?.joinToString(", ").orEmpty()
+        val conferenceSupported = if (existingSupported.contains("replaces", ignoreCase = true)) {
+            existingSupported
+        } else if (existingSupported.isBlank()) {
+            "100rel, timer, replaces"
+        } else {
+            "$existingSupported, replaces"
+        }
+        val headers = baseRequestContext.baseHeaders + mapOf(
+            "to" to listOf("<$conferenceFactoryUri>"),
+            "supported" to listOf(conferenceSupported),
+            "accept" to listOf("application/sdp, application/conference-info+xml"),
+        )
         val request = SipRequest(
             SipMethod.INVITE,
             conferenceFactoryUri,

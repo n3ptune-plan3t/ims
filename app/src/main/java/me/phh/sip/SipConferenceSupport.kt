@@ -13,6 +13,11 @@ data class ConferenceParticipant(
     val status: String,
 )
 
+data class ConferenceInfoUpdate(
+    val state: String,
+    val participants: List<ConferenceParticipant>,
+)
+
 internal object SipConferenceSupport {
     private val TAG_REGEX = Regex(";\\s*tag=([^;\\s>]+)", RegexOption.IGNORE_CASE)
     private val SIPFRAG_STATUS_REGEX = Regex("^SIP/2\\.0\\s+(\\d{3})\\b", RegexOption.MULTILINE)
@@ -36,6 +41,24 @@ internal object SipConferenceSupport {
 
     fun extractTagFromHeader(rawHeader: String): String? =
         TAG_REGEX.find(rawHeader)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+
+    /**
+     * Converts a `tel:` URI (e.g. `tel:+919876543210;phone-context=...`) into a `sip:` URI
+     * so SIP URI parameters (`;method=INVITE`) and headers (`?Replaces=...`) are RFC-valid.
+     * RFC 3966 forbids SIP header queries (`?Replaces=`) on `tel:` URIs.
+     */
+    fun toSipUriForRefer(rawTargetUri: String, realm: String): String {
+        val clean = rawTargetUri.trim().substringBefore('?')
+        val cleanRealm = realm.trim().ifEmpty { "ims.mnc001.mcc001.3gppnetwork.org" }
+        if (clean.startsWith("tel:", ignoreCase = true)) {
+            val number = clean.substring(4).substringBefore(';').trim()
+            return "sip:$number@$cleanRealm;user=phone"
+        }
+        if (clean.startsWith("sip:", ignoreCase = true) || clean.startsWith("sips:", ignoreCase = true)) {
+            return clean
+        }
+        return "sip:$clean@$cleanRealm;user=phone"
+    }
 
     fun buildReplacesValue(
         callId: String,
@@ -70,10 +93,14 @@ internal object SipConferenceSupport {
         return sb.toString()
     }
 
-    fun buildReferToInviteWithReplaces(targetUri: String, replacesValue: String): String {
-        val cleanTarget = targetUri.trim().substringBefore('?')
+    fun buildReferToInviteWithReplaces(
+        targetUri: String,
+        replacesValue: String,
+        realm: String = "ims.mnc001.mcc001.3gppnetwork.org",
+    ): String {
+        val sipTarget = toSipUriForRefer(targetUri, realm)
         val encodedReplaces = encodeReplacesForReferTo(replacesValue)
-        return "<$cleanTarget;method=INVITE?Replaces=$encodedReplaces>"
+        return "<$sipTarget;method=INVITE?Replaces=$encodedReplaces>"
     }
 
     fun buildReferToInvite(targetUri: String): String {
@@ -81,9 +108,12 @@ internal object SipConferenceSupport {
         return "<$cleanTarget>"
     }
 
-    fun buildReferToBye(targetUri: String): String {
-        val cleanTarget = targetUri.trim().substringBefore('?')
-        return "<$cleanTarget;method=BYE>"
+    fun buildReferToBye(
+        targetUri: String,
+        realm: String = "ims.mnc001.mcc001.3gppnetwork.org",
+    ): String {
+        val sipTarget = toSipUriForRefer(targetUri, realm)
+        return "<$sipTarget;method=BYE>"
     }
 
     fun normalizeParticipantTargetUri(rawParticipant: String, realm: String): String {
@@ -103,9 +133,9 @@ internal object SipConferenceSupport {
     fun parseSipFragStatusCode(sipFrag: String): Int? =
         SIPFRAG_STATUS_REGEX.find(sipFrag.trim())?.groupValues?.getOrNull(1)?.toIntOrNull()
 
-    fun parseConferenceInfoXml(xml: String): List<ConferenceParticipant> {
+    fun parseConferenceInfoDocument(xml: String): ConferenceInfoUpdate {
         val trimmed = xml.trim()
-        if (trimmed.isEmpty()) return emptyList()
+        if (trimmed.isEmpty()) return ConferenceInfoUpdate("full", emptyList())
         return try {
             val factory = DocumentBuilderFactory.newInstance().apply {
                 isNamespaceAware = true
@@ -114,6 +144,8 @@ internal object SipConferenceSupport {
                 setFeature("http://xml.org/sax/features/external-parameter-entities", false)
             }
             val doc = factory.newDocumentBuilder().parse(InputSource(StringReader(trimmed)))
+            val rootState = doc.documentElement?.getAttribute("state")?.trim()?.lowercase()
+                ?.takeIf { it.isNotEmpty() } ?: "full"
             val userNodes = doc.getElementsByTagNameNS("*", "user").let { nsList ->
                 if (nsList.length > 0) nsList else doc.getElementsByTagName("user")
             }
@@ -122,12 +154,17 @@ internal object SipConferenceSupport {
                 val userEl = userNodes.item(i) as? Element ?: continue
                 val entity = userEl.getAttribute("entity").trim()
                 if (entity.isEmpty()) continue
+                val userState = userEl.getAttribute("state").trim().lowercase()
                 val displayText = firstChildText(userEl, "display-text")
                 val endpointEl = firstChildElement(userEl, "endpoint")
                 val endpoint = endpointEl?.getAttribute("entity")?.trim()?.takeIf { it.isNotEmpty() }
-                val rawStatus = endpointEl?.let { firstChildText(it, "status") }
-                    ?: firstChildText(userEl, "status")
-                    ?: "connected"
+                val rawStatus = if (userState == "deleted") {
+                    "disconnected"
+                } else {
+                    endpointEl?.let { firstChildText(it, "status") }
+                        ?: firstChildText(userEl, "status")
+                        ?: "connected"
+                }
                 result.add(
                     ConferenceParticipant(
                         entity = entity,
@@ -137,10 +174,30 @@ internal object SipConferenceSupport {
                     ),
                 )
             }
-            result
+            ConferenceInfoUpdate(state = rootState, participants = result)
         } catch (_: Throwable) {
-            emptyList()
+            ConferenceInfoUpdate("full", emptyList())
         }
+    }
+
+    fun parseConferenceInfoXml(xml: String): List<ConferenceParticipant> =
+        parseConferenceInfoDocument(xml).participants
+
+    fun mergeConferenceParticipants(
+        existing: List<ConferenceParticipant>,
+        update: ConferenceInfoUpdate,
+    ): List<ConferenceParticipant> {
+        if (update.state == "full") {
+            return update.participants
+        }
+        val merged = LinkedHashMap<String, ConferenceParticipant>(existing.size + update.participants.size)
+        for (p in existing) {
+            merged[p.entity] = p
+        }
+        for (p in update.participants) {
+            merged[p.entity] = p
+        }
+        return merged.values.toList()
     }
 
     fun normalizeConferenceStatus(rawStatus: String): String =
