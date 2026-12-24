@@ -46,6 +46,7 @@ filegroup {
         "webrtc-aec3/**/*_avx2.cc",
         "webrtc-aec3/**/*_mips.cc",
         "webrtc-aec3/**/*_neon.cc",
+        "webrtc-aec3/**/*_sse.cc",
         "webrtc-aec3/**/*_sse2.cc",
         "webrtc-aec3/base/system_wrappers/source/cpu_features_linux.c",
     ],
@@ -53,7 +54,10 @@ filegroup {
 
 filegroup {
     name: "phhims_webrtc_aec3_sse2_sources",
-    srcs: ["webrtc-aec3/audio_processing/**/*_sse2.cc"],
+    srcs: [
+        "webrtc-aec3/audio_processing/**/*_sse.cc",
+        "webrtc-aec3/audio_processing/**/*_sse2.cc",
+    ],
 }
 
 cc_library_shared {
